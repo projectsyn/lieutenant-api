@@ -1,8 +1,10 @@
 package service
 
 import (
+	"context"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/AlekSi/pointer"
@@ -15,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/config"
 
 	"github.com/projectsyn/lieutenant-api/pkg/api"
 )
@@ -33,15 +36,18 @@ var (
 )
 
 // InstallSteward returns the JSON to install Steward on a cluster
-func (s *APIImpl) InstallSteward(c echo.Context, params api.InstallStewardParams) error {
-	ctx := c.(*APIContext)
+func (s *APIImpl) InstallSteward(ctx echo.Context, params api.InstallStewardParams) error {
+	cli, err := serverTokenClient()
+	if err != nil {
+		return err
+	}
 
 	if params.Token == nil || len(*params.Token) == 0 {
 		return echo.NewHTTPError(http.StatusBadRequest, "Missing or malformed token")
 	}
 
 	clusterList := &synv1alpha1.ClusterList{}
-	if err := ctx.client.List(ctx.Request().Context(), clusterList, client.InNamespace(s.namespace)); err != nil {
+	if err := cli.List(ctx.Request().Context(), clusterList, client.InNamespace(s.namespace)); err != nil {
 		return err
 	}
 	var token string
@@ -50,7 +56,7 @@ func (s *APIImpl) InstallSteward(c echo.Context, params api.InstallStewardParams
 		if bToken := c.Status.BootstrapToken; bToken != nil {
 			if len(bToken.Token) > 0 && bToken.Token == *params.Token {
 				if bToken.TokenValid && time.Now().Before(bToken.ValidUntil.Time) {
-					t, err := s.getServiceAccountToken(ctx, c.Name)
+					t, err := s.getServiceAccountToken(ctx.Request().Context(), cli, c.Name)
 					if err != nil {
 						return err
 					}
@@ -91,14 +97,13 @@ func (s *APIImpl) InstallSteward(c echo.Context, params api.InstallStewardParams
 		return err
 	}
 	cluster.Status.BootstrapToken.TokenValid = false
-	return ctx.client.Status().Update(ctx.Request().Context(), &cluster)
+	return cli.Status().Update(ctx.Request().Context(), &cluster)
 }
 
-func (s *APIImpl) getServiceAccountToken(ctx *APIContext, saName string) (string, error) {
-
+func (s *APIImpl) getServiceAccountToken(ctx context.Context, cli client.Client, saName string) (string, error) {
 	secrets := &corev1.SecretList{}
-	if err := ctx.client.List(
-		ctx.Request().Context(),
+	if err := cli.List(
+		ctx,
 		secrets,
 		client.InNamespace(s.namespace),
 		client.MatchingFields{"type": string(corev1.SecretTypeServiceAccountToken)},
@@ -285,3 +290,14 @@ func createStewardDeployment(apiHost, clusterID string) *appsv1.Deployment {
 	}
 	return stewardDeployment
 }
+
+// serverTokenClient provides a Kubernetes client using the server's token.
+var serverTokenClient = sync.OnceValues(func() (client.Client, error) {
+	cfg, err := config.GetConfig()
+	if err != nil {
+		return nil, err
+	}
+	return client.New(cfg, client.Options{
+		Scheme: scheme,
+	})
+})
