@@ -247,6 +247,7 @@ func rawSetupTest(t *testing.T, obj ...client.Object) (*echo.Echo, client.Client
 		return f, nil
 	}
 	testMiddleWare := KubernetesAuth{
+		cache: createCache(),
 		CreateClientFunc: func(token string) (client.Client, error) {
 			return f, nil
 		},
