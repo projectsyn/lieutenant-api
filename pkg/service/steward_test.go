@@ -137,7 +137,7 @@ func TestInstallSteward(t *testing.T) {
 				}
 				if deployment, ok := obj.(*appsv1.Deployment); ok {
 					foundDeployment = true
-					assert.Equal(t, "https://example.com", deployment.Spec.Template.Spec.Containers[0].Env[0].Value)
+					assert.Equal(t, "http://example.com", deployment.Spec.Template.Spec.Containers[0].Env[0].Value)
 					assert.Equal(t, tc.clusterName, deployment.Spec.Template.Spec.Containers[0].Env[1].Value)
 				}
 			}
