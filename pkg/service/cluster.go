@@ -196,7 +196,7 @@ func (s *APIImpl) updateCluster(ctx *APIContext, updatedCluster, originalCluster
 		base := updatedCluster.DeepCopy()
 		base.Status = originalCluster.Status
 		updatedCluster.Status = *status
-		if err := ctx.client.Status().Patch(ctx.Request().Context(), updatedCluster, client.MergeFrom(base)); err != nil {
+		if err := ctx.client.Status().Patch(ctx.Request().Context(), updatedCluster, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 			return err
 		}
 	}
