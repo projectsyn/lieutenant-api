@@ -11,6 +11,7 @@ import (
 	"github.com/labstack/echo/v4"
 	synv1alpha1 "github.com/projectsyn/lieutenant-operator/api/v1alpha1"
 	"go.uber.org/multierr"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -169,31 +170,38 @@ func (s *APIImpl) UpdateCluster(c echo.Context, clusterID api.ClusterIdParameter
 		return echo.NewHTTPError(http.StatusBadRequest, err)
 	}
 
-	existingCluster := &synv1alpha1.Cluster{}
-	if err := ctx.client.Get(ctx.Request().Context(), client.ObjectKey{Name: string(clusterID), Namespace: s.namespace}, existingCluster); err != nil {
+	originalCluster := &synv1alpha1.Cluster{}
+	if err := ctx.client.Get(ctx.Request().Context(), client.ObjectKey{Name: string(clusterID), Namespace: s.namespace}, originalCluster); err != nil {
 		return err
 	}
 
-	err := api.SyncCRDFromAPICluster(patchCluster, existingCluster)
+	updatedCluster := originalCluster.DeepCopy()
+	err := api.SyncCRDFromAPICluster(patchCluster, updatedCluster)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 	}
 
-	return s.updateCluster(ctx, existingCluster)
+	return s.updateCluster(ctx, updatedCluster, originalCluster)
 }
 
-func (s *APIImpl) updateCluster(ctx *APIContext, existingCluster *synv1alpha1.Cluster) error {
-	// Need to copy status as the update will modify it
-	status := existingCluster.Status.DeepCopy()
-	if err := ctx.client.Update(ctx.Request().Context(), existingCluster); err != nil {
+func (s *APIImpl) updateCluster(ctx *APIContext, updatedCluster, originalCluster *synv1alpha1.Cluster) error {
+	status := updatedCluster.Status.DeepCopy()
+	base := originalCluster.DeepCopy()
+	// Status changes are sent separately through the status subresource.
+	base.Status = *status.DeepCopy()
+	if err := ctx.client.Patch(ctx.Request().Context(), updatedCluster, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
-	existingCluster.Status = *status
-	if err := ctx.client.Status().Update(ctx.Request().Context(), existingCluster); err != nil {
-		return err
+	if !equality.Semantic.DeepEqual(&originalCluster.Status, status) {
+		base := updatedCluster.DeepCopy()
+		base.Status = originalCluster.Status
+		updatedCluster.Status = *status
+		if err := ctx.client.Status().Patch(ctx.Request().Context(), updatedCluster, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
 	}
 
-	ac, err := apiClusterWithInstallURL(ctx, existingCluster)
+	ac, err := apiClusterWithInstallURL(ctx, updatedCluster)
 	if err != nil {
 		return err
 	}
@@ -226,9 +234,10 @@ func (s *APIImpl) PutCluster(c echo.Context, clusterID api.ClusterIdParameter) e
 		return s.createCluster(ctx, cluster)
 	}
 
+	originalCluster := found.DeepCopy()
 	found.Spec = cluster.Spec
 	found.Annotations = cluster.Annotations
-	return s.updateCluster(ctx, found)
+	return s.updateCluster(ctx, found, originalCluster)
 }
 
 // PostClusterCompileMeta compiles the meta data of a cluster

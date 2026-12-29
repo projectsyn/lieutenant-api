@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path"
 	"strings"
@@ -17,9 +18,12 @@ import (
 	synv1alpha1 "github.com/projectsyn/lieutenant-operator/api/v1alpha1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/projectsyn/lieutenant-api/pkg/api"
 )
@@ -554,6 +558,126 @@ func TestClusterUpdateDisplayName(t *testing.T) {
 	}, clusterObj)
 	assert.NoError(t, err)
 	assert.Equal(t, newDisplayName, clusterObj.Spec.DisplayName)
+}
+
+func TestClusterUpdatePreservesCompileMeta(t *testing.T) {
+	tests := []struct {
+		name        string
+		method      string
+		body        string
+		statusPatch bool
+	}{
+		{name: "patch spec", method: http.MethodPatch, body: `{"displayName":"updated"}`},
+		{name: "patch dynamic facts", method: http.MethodPatch, body: `{"displayName":"updated","dynamicFacts":{"new":"value"}}`, statusPatch: true},
+		{name: "put spec", method: http.MethodPut, body: `{"tenant":"tenant-a","displayName":"updated"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			underlying := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(clusterA.DeepCopy()).
+				WithStatusSubresource(&synv1alpha1.Cluster{}).Build()
+			serialized, err := json.Marshal(clusterA.Status.CompileMeta)
+			require.NoError(t, err)
+			var originalCompileMeta map[string]any
+			require.NoError(t, json.Unmarshal(serialized, &originalCompileMeta))
+			delete(originalCompileMeta, "lastCompile")
+			delete(originalCompileMeta, "global")
+			delete(originalCompileMeta, "tenant")
+			var roundTrippedCompileMeta map[string]any
+			require.NoError(t, json.Unmarshal(serialized, &roundTrippedCompileMeta))
+			require.NotEqual(t, originalCompileMeta, roundTrippedCompileMeta)
+
+			clusterPatches, statusPatches := 0, 0
+			wrapped := interceptor.NewClient(underlying, interceptor.Funcs{
+				Update: func(context.Context, client.WithWatch, client.Object, ...client.UpdateOption) error {
+					return fmt.Errorf("full cluster updates are forbidden")
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					clusterPatches++
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(data, &fields))
+					require.NotContains(t, fields, "status")
+					var metadata map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(fields["metadata"], &metadata))
+					require.Contains(t, metadata, "resourceVersion")
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					statusPatches++
+					data, err := patch.Data(obj)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(data, &fields))
+					var status map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(fields["status"], &status))
+					require.NotContains(t, status, "compileMeta")
+					return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
+				},
+			})
+
+			req := httptest.NewRequest(tt.method, "/clusters/"+clusterA.Name, strings.NewReader(tt.body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ctx := &APIContext{Context: echo.New().NewContext(req, rec), client: wrapped}
+			service := &APIImpl{namespace: clusterA.Namespace}
+			if tt.method == http.MethodPatch {
+				err = service.UpdateCluster(ctx, api.ClusterIdParameter(clusterA.Name))
+			} else {
+				err = service.PutCluster(ctx, api.ClusterIdParameter(clusterA.Name))
+			}
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, 1, clusterPatches)
+			if tt.statusPatch {
+				assert.Equal(t, 1, statusPatches)
+			} else {
+				assert.Zero(t, statusPatches)
+			}
+			current := &synv1alpha1.Cluster{}
+			require.NoError(t, underlying.Get(context.Background(), client.ObjectKeyFromObject(clusterA), current))
+			assert.Equal(t, "updated", current.Spec.DisplayName)
+			assert.Equal(t, clusterA.Status.CompileMeta, current.Status.CompileMeta)
+			if tt.method == http.MethodPut {
+				assert.Empty(t, current.Spec.Facts)
+				assert.Empty(t, current.Spec.GitRepoURL)
+				assert.Empty(t, current.Annotations)
+			}
+			if tt.statusPatch {
+				assert.Equal(t, `"value"`, current.Status.Facts["new"])
+				assert.Equal(t, clusterA.Status.Facts["escaped"], current.Status.Facts["escaped"])
+			}
+		})
+	}
+}
+
+func TestClusterUpdatePatchConflictsOnConcurrentChange(t *testing.T) {
+	underlying := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(clusterA.DeepCopy()).
+		WithStatusSubresource(&synv1alpha1.Cluster{}).Build()
+	wrapped := interceptor.NewClient(underlying, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			current := &synv1alpha1.Cluster{}
+			if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+				return err
+			}
+			current.Spec.DisplayName = "concurrent"
+			if err := c.Update(ctx, current); err != nil {
+				return err
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	req := httptest.NewRequest(http.MethodPatch, "/clusters/"+clusterA.Name, strings.NewReader(`{"displayName":"updated"}`))
+	ctx := &APIContext{Context: echo.New().NewContext(req, httptest.NewRecorder()), client: wrapped}
+	err := (&APIImpl{namespace: clusterA.Namespace}).UpdateCluster(ctx, api.ClusterIdParameter(clusterA.Name))
+	require.True(t, apierrors.IsConflict(err), "expected conflict, got %v", err)
+
+	current := &synv1alpha1.Cluster{}
+	require.NoError(t, underlying.Get(context.Background(), client.ObjectKeyFromObject(clusterA), current))
+	assert.Equal(t, "concurrent", current.Spec.DisplayName)
 }
 
 func mustNewAPIClusterFromCRD(t *testing.T, cluster synv1alpha1.Cluster) *api.Cluster {
